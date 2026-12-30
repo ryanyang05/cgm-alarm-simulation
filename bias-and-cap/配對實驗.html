@@ -1,0 +1,82 @@
+<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>補償上限與誤報｜配對實驗</title><style>
+body{max-width:1040px;margin:3.5vh auto;padding:0 4vw;color:#153842;font:18px/1.65 system-ui,"Microsoft JhengHei",sans-serif}h1{font-size:2rem;line-height:1.35}h2{font-size:1.35rem;color:#086b62}header{border-bottom:3px solid #13756c;padding-bottom:12px}button,select{font:inherit;padding:.4em .7em;border:1px solid #b4c9c7;background:white;color:inherit;cursor:pointer;border-radius:5px}button{background:#0c3a43;color:white}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;text-align:right}th,td{padding:.6em .7em;border-bottom:1px solid #bdcecf}th{background:#e7f2f0}th:first-child,td:first-child{text-align:left}label{display:inline-block;margin:0 18px 12px 0}#out{font-weight:bold;color:#973716;font-size:1.13rem}pre{font:14px/1.55 monospace;overflow:auto;background:#f2f6f6;padding:1em}summary{cursor:pointer;margin:1em 0}small{color:#4d6871}section{overflow-x:auto}td,th{white-space:nowrap}
+</style><body><header><small>生醫工程概論　／　配對模擬</small><h1>補償上限與誤報</h1>
+<p>同一條血糖曲線配上同一組雜訊，只把斜率補償的上限從 18 改成 12 mg/dL。兩種設定都要連續三筆低於 70 mg/dL 才通知。</p>
+<label>測試批次　<select id="batch"><option value="10001">追加測試　10001–20000</option><option value="1">第一批　1–200</option><option value="201">第二批　201–400</option></select></label>
+<label>固定偏差　<select id="bias"><option value="0">無</option><option value="1">每筆低估 4 mg/dL</option></select></label></header>
+<h2>警報表現</h2><section><table><thead><tr><th>補償上限</th><th>誤報次數</th><th>誤報率</th><th>中位延遲</th><th>過早</th><th>逾時或漏報</th></tr></thead><tbody id="data"></tbody></table></section>
+<p id="out" aria-live="polite">計算中…</p><p id="pairs"></p><h2>讀表方式</h2><p>未跌破門檻的曲線最低為 77.5 mg/dL。第 20 至 65 分鐘只要響過一次即計為誤報。另一條曲線最低為 57.5 mg/dL，第 41 分鐘首次低於門檻。延遲取首次警報時間減去 41 分鐘，僅統計提前不超過 5 分鐘且延後不超過 15 分鐘的測試。</p>
+<p>每分鐘取樣一次。時間常數 8 分鐘，雜訊標準差 3 mg/dL，補償時間 6 分鐘。每次用最近七筆讀值做直線迴歸，取末端估計值再加上限幅後的斜率補償項。切換偏差時，同一種子沿用同一組雜訊。</p><button id="save">下載本批逐次結果（CSV）</button>
+<details><summary>檢視計算程式與種子設定</summary><pre id="src"></pre></details><small>本組模擬，對應書面表 7 至表 9 及「警報設計與改進」。每筆資料代表一組合成雜訊。程式由 ChatGPT／Codex 協助撰寫及驗算。</small>
+<script id="engine">
+const methods = ['原始讀值', '逐點補償', '趨勢補償', '趨勢＋連續確認']
+const defaults = {tau:8, noise:3, gain:6, seed:1, low:true, start:1}
+function normalGenerator(seed) {
+  let state = seed
+  function uniform() {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0
+    return (state + 0.5) / 4294967296
+  }
+  return () => Math.sqrt(-2*Math.log(uniform())) * Math.cos(2*Math.PI*uniform())
+}
+function run({tau, noise, gain, seed, low, cap, bias}) {
+  const gaussian = normalGenerator(seed)
+  const truth = [], raw = [], direct = [], trend = []
+  const minimum = low ? 57.5 : 77.5
+  const alpha = 1 - Math.exp(-1/tau)
+  let tissue = 120
+  for (let t=0; t<=80; t++) {
+    truth[t] = Math.max(minimum, Math.min(120, t<=50 ? 120-2.5*(t-20) : minimum+2.5*(t-50)))
+    tissue += alpha*(truth[t]-tissue)
+    raw[t] = tissue + noise*gaussian()+bias
+    direct[t] = t===0 ? raw[t] : raw[t] + gain*(raw[t]-raw[t-1])
+    trend[t] = raw[t]
+    if (t>=6) {
+      let mean=0, slope=0
+      for (let j=-3; j<=3; j++) {
+        mean += raw[t-3+j]/7
+        slope += j*raw[t-3+j]/28
+      }
+      trend[t] = mean + 3*slope + Math.max(-cap,Math.min(cap,gain*slope))
+    }
+  }
+  return [truth,raw,direct,trend]
+}
+function evaluate(lines) {
+  const crossing = series => series.findIndex((v,t)=>t>=20 && t<=65 && v<70)
+  const time = crossing(lines[0])
+  return [...lines.slice(1),lines[3]].map((series,index)=>{
+    let error = 0
+    for(let t=21;t<=45;t++) error += Math.abs(series[t]-lines[0][t])/25
+    const alarm = index===3 ? series.findIndex((v,t)=>t>=22 && t<=65 && v<70 && series[t-1]<70 && series[t-2]<70) : crossing(series)
+    return {time,alarm,error}
+  })
+}
+
+
+function test(start=10001,N=10000){
+let all=[], stats=[], median=a=>{let s=a.slice().sort((x,y)=>x-y);return (s[Math.floor((s.length-1)/2)]+s[Math.floor(s.length/2)])/2}
+for(let seed=start;seed<start+N;seed++){
+ let row=[seed]
+ for(let bias of [0,-4])for(let cap of [18,12]){
+  let pos=evaluate(run({...defaults,seed,bias,cap,low:true}))[3]
+  let neg=evaluate(run({...defaults,seed,bias,cap,low:false}))[3]
+  row.push(pos.alarm<0?null:pos.alarm-pos.time, Number(neg.alarm>=0))
+ }
+ all.push(row)
+}
+for(let k of [1,5]){
+ let pairs=all.map(r=>[r[k+1],r[k+3]]), d=[k,k+2].map(j=>all.map(r=>r[j]).filter(v=>v!=null&&v>=-5&&v<=15))
+ let counts=[0,1,2,3].map(m=>pairs.filter(([a,b])=>a*2+b===m).length)
+ stats.push({bias:k===1?0:-4,counts,fp:[counts[3]+counts[2],counts[3]+counts[1]],med:d.map(median),eligible:d.map(a=>a.length),miss:[k,k+2].map(j=>all.filter(r=>r[j]==null||r[j]>15).length),early:[k,k+2].map(j=>all.filter(r=>r[j]!=null&&r[j]<-5).length)})
+}
+return {all,stats}
+}</script><script>
+const get=k=>document.getElementById(k), f=x=>x.toLocaleString('en-US');let data;
+function calculate(){const a=+get('batch').value;data=test(a,a>400?10000:200);show()}
+function show(){let n=data.all.length,v=data.stats[+get('bias').value],d=v.med[1]-v.med[0];
+get('data').innerHTML=[18,12].map((c,i)=>'<tr><td>'+c+' mg/dL</td><td>'+f(v.fp[i])+' / '+f(n)+'</td><td>'+(v.fp[i]*100/n).toFixed(2)+'%</td><td>'+v.med[i]+' 分鐘</td><td>'+v.early[i]+'</td><td>'+v.miss[i]+'</td></tr>').join('');
+get('out').textContent='調低上限後，少了 '+f(v.fp[0]-v.fp[1])+' 次誤報，中位延遲'+(d?'增加 '+d+' 分鐘。':'不變。');
+get('pairs').textContent='逐組配對後，'+f(v.counts[2])+' 組由誤報轉為未發報，'+f(v.counts[1])+' 組新增誤報。另有 '+f(v.counts[3])+' 組在兩種設定下都誤報，'+f(v.counts[0])+' 組都沒有誤報。'}
+get('save').onclick=()=>{let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['seed,delay_0_18,false_0_18,delay_0_12,false_0_12,delay_neg4_18,false_neg4_18,delay_neg4_12,false_neg4_12\r\n'+data.all.map(r=>r.join(',')).join('\r\n')],{type:'text/csv'}));a.download='CGM_'+data.all[0][0]+'-'+data.all.at(-1)[0]+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)}
+get('batch').onchange=calculate;get('bias').onchange=show;get('src').textContent=get('engine').textContent;calculate();</script></body></html>

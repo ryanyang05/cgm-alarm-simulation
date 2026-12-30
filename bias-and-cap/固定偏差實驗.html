@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-Hant"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>兩次採血之間｜CGM 互動實驗</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf3f3;color:#0d3540;font-family:"Microsoft JhengHei",system-ui,sans-serif}button{color:inherit;font:inherit;background:white;cursor:pointer;padding:.65em .95em;border:1px solid #b6cccd;border-radius:.4em}button:hover{border-color:#047970}button[aria-pressed=true]{background:#103842;border-color:#103842;color:#fff}button:focus-visible{outline:3px solid #bf491c}main{margin:0 auto;width:min(97vw,139vh,1550px);padding:1.3vh 0}header,footer{display:flex;gap:.65rem;flex-wrap:wrap;justify-content:space-between;align-items:center;font-size:clamp(13px,1.1vw,18px)}nav{display:flex;gap:.35rem;flex-wrap:wrap}canvas{width:100%;display:block;margin:1.6vh auto;background:#fff;box-shadow:0 2px 10px #1235}footer{color:#405e67}footer button{display:flex;gap:.4rem;padding:.4em .85em}#screen:fullscreen{background:#fff;object-fit:contain;margin:0;box-shadow:none}#announce{position:absolute;clip-path:inset(100%);width:1px;height:1px;overflow:hidden}kbd{font-family:inherit;font-weight:700}details{font-size:15px;color:#405e67;line-height:1.75}summary{cursor:pointer}#export{margin-top:.3rem}a{color:#00655a}
+</style></head>
+<body><main><header><nav id="modes" aria-label="圖表階段"></nav><button id="full">全螢幕 F</button></header>
+<canvas id="screen" width="1920" height="1080" role="img" aria-label="CGM 合成訊號互動圖" tabindex="0"></canvas><div id="announce" aria-live="polite"></div>
+<footer><span><kbd>空白鍵</kbd> 或 <kbd>→</kbd> 下一步　<kbd>←</kbd> 上一步　<kbd>1–5</kbd> 跳頁　<kbd>F</kbd> 全螢幕　<kbd>Esc</kbd> 退出全螢幕</span><button id="export">下載偏差測試 CSV</button></footer>
+<details><summary>計算方式與限制</summary><p>圖 1–3 使用「跌破門檻」合成曲線。延遲示意設 τ = 8 分、σ = 0。圖 4–5 只取「接近後回升」情境，參考值最低 77.5 mg/dL。固定種子 1 至 200、τ = 8 分、σ = 3 mg/dL、h = 6 分。對原始讀值加上固定偏差，再重算最近七點斜率與趨勢補償。在第 20 至 65 分鐘內，連續三筆低於 70 就記一條誤報，每條最多一次。CSV 每列是一個種子在特定偏差下的首次警報，空白表示沒有警報。</p><p>偏差為教學假設，與特定廠商無關。只改變固定偏差和雜訊，無法由此推估臨床警報效能或事故發生率。此頁使用 ChatGPT／Codex 協助撰寫。</p></details>
+</main><script>
+'use strict'
+const methods = ['原始讀值', '逐點補償', '趨勢補償', '趨勢＋連續確認']
+const defaults = {tau:8, noise:3, gain:6, seed:1, low:true, start:1}
+function normalGenerator(seed) {
+  let state = seed
+  function uniform() {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0
+    return (state + 0.5) / 4294967296
+  }
+  return () => Math.sqrt(-2*Math.log(uniform())) * Math.cos(2*Math.PI*uniform())
+}
+function run({tau, noise, gain, seed, low}) {
+  const gaussian = normalGenerator(seed)
+  const truth = [], raw = [], direct = [], trend = []
+  const minimum = low ? 57.5 : 77.5
+  const alpha = 1 - Math.exp(-1/tau)
+  let tissue = 120
+  for (let t=0; t<=80; t++) {
+    truth[t] = Math.max(minimum, Math.min(120, t<=50 ? 120-2.5*(t-20) : minimum+2.5*(t-50)))
+    tissue += alpha*(truth[t]-tissue)
+    raw[t] = tissue + noise*gaussian()
+    direct[t] = t===0 ? raw[t] : raw[t] + gain*(raw[t]-raw[t-1])
+    trend[t] = raw[t]
+    if (t>=6) {
+      let mean=0, slope=0
+      for (let j=-3; j<=3; j++) {
+        mean += raw[t-3+j]/7
+        slope += j*raw[t-3+j]/28
+      }
+      trend[t] = mean + 3*slope + Math.max(-18,Math.min(18,gain*slope))
+    }
+  }
+  return [truth,raw,direct,trend]
+}
+function evaluate(lines) {
+  const crossing = series => series.findIndex((v,t)=>t>=20 && t<=65 && v<70)
+  const time = crossing(lines[0])
+  return [...lines.slice(1),lines[3]].map((series,index)=>{
+    let error = 0
+    for(let t=21;t<=45;t++) error += Math.abs(series[t]-lines[0][t])/25
+    const alarm = index===3 ? series.findIndex((v,t)=>t>=22 && t<=65 && v<70 && series[t-1]<70 && series[t-2]<70) : crossing(series)
+    return {time,alarm,error}
+  })
+}
+function batch(options) {
+  const stats = methods.map(()=>({error:0,delays:[],early:0,miss:0,falseAlarm:0}))
+  for(let seed=options.start;seed<options.start+200;seed++){
+    const low = evaluate(run({...options,seed,low:true}))
+    const safe = evaluate(run({...options,seed,low:false}))
+    stats.forEach((s,i)=>{
+      const {time,alarm,error} = low[i]
+      s.error+=error/200
+      if(alarm<0 || alarm>time+15) s.miss++
+      else if(alarm<time-5) s.early++
+      else s.delays.push(alarm-time)
+      if(safe[i].alarm>=0) s.falseAlarm++
+    })
+  }
+  return stats.map(s=>{
+    const a=s.delays.sort((x,y)=>x-y)
+    const median = a.length ? (a[Math.floor((a.length-1)/2)]+a[Math.floor(a.length/2)])/2 : null
+    return {...s,delays:a.length,median}
+  })
+}
+const offsets=[0,-2,-4,-6,-8], truth=run(defaults)[0],clean=run({...defaults,noise:0})[1]
+function biasTrial(seed,bias){
+ const raw=run({...defaults,low:false,seed})[1].map(y=>y+bias)
+ const trend=raw.map((y,t)=>{
+   if(t<6)return y
+   const a=raw.slice(t-6,t+1)
+   const slope=a.reduce((s,v,j)=>s+(j-3)*v,0)/28
+   return a.reduce((s,v)=>s+v,0)/7+3*slope+Math.max(-18,Math.min(18,6*slope))
+ })
+ return trend.findIndex((v,t)=>t>=22&&t<=65&&Math.max(v,trend[t-1],trend[t-2])<70)
+}
+const times=offsets.map(b=>Array.from({length:200},(_,i)=>biasTrial(i+1,b)))
+const counts=times.map(a=>a.filter(t=>t>=0).length)
+const canvas=document.getElementById('screen'),ctx=canvas.getContext('2d'),ink='#103642',teal='#00746B',sub='#46626D',blue='#305FB3',red='#B34120',gray='#DDE7E8'
+const labels=['兩次採血','揭開曲線','感測延遲','連續確認','持續偏低']
+const titles=['指尖採血','兩次採血間的血糖變化','CGM 感測延遲','連續三點確認','固定偏差與誤報']
+let state=0
+function txt(s,x,y,size=30,color=ink,bold=false,align='left'){
+ ctx.textAlign=align;ctx.textBaseline='middle';ctx.font=(bold?'700 ':'400 ')+size+'px "Microsoft JhengHei",Arial,sans-serif';ctx.fillStyle=color;ctx.fillText(s,x,y)
+}
+function ln(x,y,u,v,color=gray,lw=2,dash=[]){
+ ctx.strokeStyle=color;ctx.lineWidth=lw;ctx.setLineDash(dash);ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(u,v);ctx.stroke();ctx.setLineDash([])
+}
+function dot(x,y,clr,r=13){ctx.beginPath();ctx.arc(x,y,r,0,2*Math.PI);ctx.fillStyle=clr;ctx.fill();ctx.strokeStyle='white';ctx.lineWidth=4;ctx.stroke()}
+function legend(x,y,color,s,dashed=false){ln(x,y,x+60,y,color,7,dashed?[14,9]:[]);txt(s,x+78,y,31,sub)}
+function curve(a,X,Y,col){ctx.strokeStyle=col;ctx.lineWidth=8;ctx.beginPath();a.forEach((y,t)=>t===0?ctx.moveTo(X(t),Y(y)):ctx.lineTo(X(t),Y(y)));ctx.stroke()}
+function drawMain(){
+ const X=t=>157+20.55*t,Y=v=>813-(v-40)*5.55
+ txt('葡萄糖濃度（mg/dL）',94,203,31,sub,true)
+ if(state>=1)legend(870,203,teal,'參考血糖')
+ if(state===2)legend(1145,203,blue,'無雜訊感測值')
+ legend(1520,203,red,'低值門檻 70',true)
+ ctx.fillStyle='#FFF4EF';ctx.fillRect(X(0),Y(70),X(80)-X(0),Y(40)-Y(70))
+ for(let v of [40,60,70,80,100,120,140]){if(v!==70)ln(X(0),Y(v),X(80),Y(v));txt(v,137,Y(v),30,v===70?red:sub,v===70,'right')}
+ for(let t=0;t<=80;t+=10){ln(X(t),Y(140),X(t),Y(40));txt(t,X(t),857,30,sub,false,'center')}
+ ln(X(0),Y(70),X(80),Y(70),red,4,[19,12]);txt('時間（分）',1850,900,28,sub,false,'right')
+ if(state===0)txt('？',X(47),Y(91),111,sub,true,'center')
+ if(state>0)curve(truth,X,Y,teal)
+ if(state===2)curve(clean,X,Y,blue)
+ for(let t of [20,75]){dot(X(t),Y(120),ink,16);txt(t+' 分，120',X(t),Y(120)-54,35,ink,true,'center')}
+ if(state>0){
+  ln(X(41),Y(130),X(41),Y(40),sub,3,[7,8]);dot(X(41),Y(67.5),teal,14)
+  txt('第 41 分鐘',X(41),Y(133),30,sub,true,'center')
+  txt('67.5',X(41)-31,Y(67.5)+33,34,teal,true,'right')
+  if(state===1){txt('最低 57.5',X(47.5),Y(57.5)+51,32,teal,true,'center')}
+  if(state===2){dot(X(41),Y(clean[41]),blue,15);txt(clean[41].toFixed(1),X(41)+31,Y(clean[41])-30,36,blue,true)}
+ }
+ const caption=['假設只在第 20、75 分鐘採血，兩次讀值相同。','第 40 分鐘恰好等於 70，第 41 分鐘才首次低於門檻。','時間常數為 8 分鐘。移除雜訊後，這一刻仍相差 17.4 mg/dL。'][state]
+ txt(caption,94,937,42,state===0?ink:teal,true)
+ txt('本組合成訊號，每分鐘取樣一次。假設兩次採血皆無量測誤差。',95,1022,27,sub)
+}
+function drawBias(){
+ txt('每條參考曲線最低 77.5 mg/dL，全程高於警報門檻。',94,207,37,sub)
+ const X=j=>150+j*330,Y=v=>803-4.8*v
+ txt('誤報比例',91,288,30,sub,true)
+ if(state===3){
+  const rates=[times[0].reduce((s,v,i)=>s+(evaluate(run({...defaults,low:false,seed:i+1}))[2].alarm>=0),0),counts[0]]
+  for(let j=0;j<2;j++){
+   let x=140+j*876
+   txt(j?'趨勢補償加三點確認':'單點趨勢補償',x,407,44,ink,true)
+   txt((rates[j]/2).toFixed(1)+'%',x,549,112,j?teal:red,true)
+   txt(rates[j]+' / 200 條曲線',x,665,40,sub)
+   ctx.fillStyle='#E6EEEE';ctx.fillRect(x,750,750,33);ctx.fillStyle=j?teal:red;ctx.fillRect(x,750,750*rates[j]/200,33)
+  }
+  txt('連續三筆低於門檻才觸發警報，減少了短暫波動造成的誤報。',94,931,42,ink,true)
+ }else{
+  for(let y=0;y<=100;y+=25){ln(188,Y(y),1810,Y(y));txt(y+'%',165,Y(y),30,sub,false,'right')}
+  counts.forEach((v,j)=>{const x=X(j)+188,col=j===2?red:teal;ctx.fillStyle=col;ctx.fillRect(x-91,Y(v/2),182,803-Y(v/2));txt((v/2).toFixed(1)+'%',x,Y(v/2)-38,39,col,true,'center');txt(offsets[j]+' mg/dL',x,851,33,sub,true,'center')})
+  txt('全程低估 4 mg/dL，三點確認誤報從 20 條增加到 124 條。',94,930,42,ink,true)
+ }
+ txt('本組合成資料，種子 1–200，τ = 8 分、σ = 3 mg/dL、h = 6 分。每條曲線至多計一次。',95,1022,26,sub)
+}
+function render(s){state=Math.max(0,Math.min(4,s));ctx.fillStyle='white';ctx.fillRect(0,0,1920,1080);txt(titles[state],87,94,64,ink,true);ctx.lineJoin='round';if(state<3)drawMain();else drawBias();document.querySelectorAll('#modes button').forEach((b,i)=>b.setAttribute('aria-pressed',String(i===state)));canvas.setAttribute('aria-label',titles[state]);document.getElementById('announce').textContent=titles[state]}
+const full=()=>document.fullscreenElement?document.exitFullscreen():canvas.requestFullscreen()
+labels.forEach((v,i)=>{const btn=document.createElement('button');btn.textContent=(i+1)+'  '+v;btn.onclick=()=>{render(i);canvas.focus({preventScroll:true})};document.getElementById('modes').append(btn)})
+document.querySelector('#full').onclick=full
+document.addEventListener('keydown',e=>{if(e.ctrlKey||e.altKey||e.metaKey)return;if([' ','ArrowRight','ArrowLeft','1','2','3','4','5','f','F','Home'].includes(e.key)){e.preventDefault();if(e.key==='f'||e.key==='F')full();else if(e.key==='Home')render(0);else if(e.key==='ArrowLeft')render(state-1);else if(/^[1-5]$/.test(e.key))render(+e.key-1);else render((state+1)%5)}})
+canvas.onclick=()=>render((state+1)%5)
+document.querySelector('#export').onclick=()=>{let rows=['offset_mg_dl,seed,tau_min,sigma_mg_dl,h_min,scenario,method,first_alarm_min'];times.forEach((arr,j)=>arr.forEach((v,i)=>rows.push([offsets[j],i+1,8,3,6,'near','趨勢＋連續確認',v<0?'':v].join(','))));const a=document.createElement('a');a.download='CGM_固定偏差_1000筆.csv';a.href=URL.createObjectURL(new Blob(['\uFEFF'+rows.join('\r\n')],{type:'text/csv;charset=utf-8'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)}
+render(0)
+</script></body></html>

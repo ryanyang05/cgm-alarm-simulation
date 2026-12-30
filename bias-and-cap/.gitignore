@@ -1,0 +1,8 @@
+__pycache__/
+.venv/
+bias_trace.csv
+cap_trace.csv
+summary.csv
+paired_counts.csv
+delay_hist.csv
+fig[456].png

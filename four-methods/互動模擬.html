@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CGM 實驗室｜警報要等多久？</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#eff4f3;color:#142f36;font:16px/1.5 system-ui,"Microsoft JhengHei",sans-serif}
+main{max-width:1250px;margin:auto;padding:22px 3vw}
+header,.row,nav,.controls,.metrics{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+h1,h2,p{margin:0}h1{font-size:clamp(24px,2.5vw,35px);letter-spacing:-.5px}
+h2{font-size:19px}
+small,footer,.note{font-size:14px;color:#48656b}
+button,select{font:inherit;color:inherit;cursor:pointer;border:1px solid #c3d4d2;border-radius:8px;background:white;padding:7px 12px}
+button[aria-pressed=true]{background:#163c43;color:white;border-color:#163c43}
+section{background:white;border:1px solid #d6e2df;padding:15px 22px;border-radius:14px;margin:13px 0}
+nav{justify-content:flex-start}
+.controls{gap:24px;margin:12px 0 0}
+.controls label{flex:1;min-width:180px;font-size:15px}
+output{float:right;font-weight:bold}input[type=range]{width:100%;accent-color:#00796f;margin:6px 0 0}
+canvas{display:block;width:100%;height:clamp(215px,32vh,355px)}
+.metrics{gap:6px}
+.metrics div{border-left:4px solid var(--c);padding:0 10px;flex:1;min-width:135px}
+.metrics b{display:block;font-size:19px;font-variant-numeric:tabular-nums}
+.metrics span{font-size:14px;color:#41595d}
+.table{overflow:auto}table{border-collapse:collapse;text-align:right;min-width:715px;width:100%;font-variant-numeric:tabular-nums;margin:8px 0}
+th,td{padding:6px 9px;border-bottom:1px solid #dce7e4}
+th:first-child,td:first-child{text-align:left}
+thead{font-size:14px;color:#476269}tbody tr:last-child{background:#e1f4ed}
+footer{margin:12px 0}summary{cursor:pointer}details p{margin:8px 0}
+@media(max-width:640px){section{padding:12px}main{padding:12px}.controls{gap:5px}nav{gap:5px}button{font-size:14px}}
+</style>
+<main>
+<header><div><small>連續血糖監測 CGM　／　教學模擬，無病人資料</small><h1>警報提早了，誤報會增加嗎？</h1></div>
+<nav><button id="low">跌破門檻</button><button id="safe">接近後回升</button><button id="reset">重設</button></nav></header>
+<section>
+<div class="row"><h2>第 20–65 分鐘內的首次警報</h2>
+<nav><label><input type="checkbox" id="naive"> 顯示逐點補償</label>
+<button id="next">換一組雜訊</button><small id="seed"></small></nav></div>
+<canvas id="chart" aria-label="參考血糖、原始讀值與補償後的趨勢比較"></canvas>
+<div class="metrics" id="metrics"></div>
+<div class="controls">
+<label>時間常數 τ <output id="tauOut"></output><input type="range" min="2" max="15" id="tau"></label>
+<label>雜訊標準差 σ <output id="noiseOut"></output><input type="range" min="0" max="8" id="noise"></label>
+<label>補償參數 h <output id="gainOut"></output><input type="range" min="0" max="12" id="gain"></label>
+</div>
+</section>
+<section>
+<div class="row"><h2>兩種情境各模擬 200 次</h2>
+<nav><select id="group" aria-label="模擬種子組別"><option value="1">第一組種子 1–200</option><option value="201">第二組種子 201–400</option></select><button id="csv">下載結果 CSV</button></nav></div>
+<div class="table"><table><thead><tr><th>方法</th><th>下降段 MAE</th><th>窗內次數</th><th>延遲中位數</th><th>過早</th><th>逾時或漏報</th><th>未跌破卻誤報</th></tr></thead><tbody id="results"></tbody></table></div>
+<p class="note">前五項統計取自跌破情境，末欄取自未跌破情境。延遲只計入首次警報落在參考越線前 5 至後 15 分鐘的試次。負值代表提早。</p>
+</section>
+<footer>
+<details><summary>模型、單位與限制</summary>
+<p>每分鐘取樣。參考血糖自第 20 分鐘以每分鐘 2.5 mg/dL 下降，最低 57.5 或 77.5 mg/dL，第 50 分鐘後回升。感測器以一階低通模型加入延遲，再疊加高斯白雜訊。改變參數後，相同種子會重用同一串標準常態亂數。</p>
+<p>逐點補償使用相鄰兩點的斜率。趨勢補償用過去七點（含當下）做線性回歸，在擬合末端加上 h 乘斜率，額外修正最多 ±18 mg/dL。連續確認與趨勢補償共用同一條曲線，連續三點低於 70 mg/dL 才觸發，記第三點的時間。其餘方法採單點觸發。</p>
+<p>下降段 MAE 取第 21–45 分鐘的平均絕對誤差，單位 mg/dL。每次只評首次警報。這是合成訊號的演算法比較，無法推論市售產品表現或用於醫療決策。</p>
+</details></footer>
+</main>
+<script>
+const methods = ['原始讀值', '逐點補償', '趨勢補償', '趨勢＋連續確認']
+const defaults = {tau:8, noise:3, gain:6, seed:1, low:true, start:1}
+function normalGenerator(seed) {
+  let state = seed
+  function uniform() {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0
+    return (state + 0.5) / 4294967296
+  }
+  return () => Math.sqrt(-2*Math.log(uniform())) * Math.cos(2*Math.PI*uniform())
+}
+function run({tau, noise, gain, seed, low}) {
+  const gaussian = normalGenerator(seed)
+  const truth = [], raw = [], direct = [], trend = []
+  const minimum = low ? 57.5 : 77.5
+  const alpha = 1 - Math.exp(-1/tau)
+  let tissue = 120
+  for (let t=0; t<=80; t++) {
+    truth[t] = Math.max(minimum, Math.min(120, t<=50 ? 120-2.5*(t-20) : minimum+2.5*(t-50)))
+    tissue += alpha*(truth[t]-tissue)
+    raw[t] = tissue + noise*gaussian()
+    direct[t] = t===0 ? raw[t] : raw[t] + gain*(raw[t]-raw[t-1])
+    trend[t] = raw[t]
+    if (t>=6) {
+      let mean=0, slope=0
+      for (let j=-3; j<=3; j++) {
+        mean += raw[t-3+j]/7
+        slope += j*raw[t-3+j]/28
+      }
+      trend[t] = mean + 3*slope + Math.max(-18,Math.min(18,gain*slope))
+    }
+  }
+  return [truth,raw,direct,trend]
+}
+function evaluate(lines) {
+  const crossing = series => series.findIndex((v,t)=>t>=20 && t<=65 && v<70)
+  const time = crossing(lines[0])
+  return [...lines.slice(1),lines[3]].map((series,index)=>{
+    let error = 0
+    for(let t=21;t<=45;t++) error += Math.abs(series[t]-lines[0][t])/25
+    const alarm = index===3 ? series.findIndex((v,t)=>t>=22 && t<=65 && v<70 && series[t-1]<70 && series[t-2]<70) : crossing(series)
+    return {time,alarm,error}
+  })
+}
+function batch(options) {
+  const stats = methods.map(()=>({error:0,delays:[],early:0,miss:0,falseAlarm:0}))
+  for(let seed=options.start;seed<options.start+200;seed++){
+    const low = evaluate(run({...options,seed,low:true}))
+    const safe = evaluate(run({...options,seed,low:false}))
+    stats.forEach((s,i)=>{
+      const {time,alarm,error} = low[i]
+      s.error+=error/200
+      if(alarm<0 || alarm>time+15) s.miss++
+      else if(alarm<time-5) s.early++
+      else s.delays.push(alarm-time)
+      if(safe[i].alarm>=0) s.falseAlarm++
+    })
+  }
+  return stats.map(s=>{
+    const a=s.delays.sort((x,y)=>x-y)
+    const median = a.length ? (a[Math.floor((a.length-1)/2)]+a[Math.floor(a.length/2)])/2 : null
+    return {...s,delays:a.length,median}
+  })
+}
+const get = id => document.getElementById(id)
+const colors = ['#07776d','#3f68b0','#8b999e','#b7791f','#113540']
+let options = {...defaults}
+const sliders = ['tau','noise','gain']
+function draw(lines, alarms) {
+  const canvas=get('chart')
+  const w=canvas.clientWidth, h=canvas.clientHeight
+  const scale=window.devicePixelRatio||1
+  canvas.width=w*scale
+  canvas.height=h*scale
+  const ctx=canvas.getContext('2d')
+  ctx.scale(scale,scale)
+  const visible=get('naive').checked ? [0,1,2,3] : [0,1,3]
+  const points=visible.flatMap(i=>lines[i])
+  const min=Math.min(40,Math.floor(Math.min(...points)/20)*20)
+  const max=Math.max(140,Math.ceil(Math.max(...points)/20)*20)
+  const x=t=>42+(w-68)*t/80
+  const y=v=>22+(h-54)*(max-v)/(max-min)
+  ctx.font='13px system-ui'
+  ctx.fillStyle='#50696f'
+  ctx.fillText('mg/dL',1,13)
+  ctx.fillStyle='#fff3ee'
+  ctx.fillRect(x(0),y(70),x(80)-x(0),y(min)-y(70))
+  function line(x1,y1,x2,y2,color) {
+    ctx.strokeStyle=color
+    ctx.beginPath()
+    ctx.moveTo(x1,y1)
+    ctx.lineTo(x2,y2)
+    ctx.stroke()
+  }
+  ctx.fillStyle='#50696f'
+  const step=Math.ceil((max-min)/120)*20
+  for(let v=min;v<=max;v+=step){
+    line(x(0),y(v),x(80),y(v),'#dce7e7')
+    if(Math.abs(y(v)-y(70))>13)ctx.fillText(v,5,y(v)+4)
+  }
+  for(let t=0;t<=80;t+=w<500?20:10) {
+    line(x(t),y(min),x(t),y(max),'#e7eeee')
+    ctx.fillText(t===80?'80 分':t,x(t)-9,h-10)
+  }
+  ctx.fillStyle='#ad3825'
+  ctx.fillText('70',5,y(70)+4)
+  ctx.setLineDash([6,4])
+  line(x(0),y(70),x(80),y(70),'#c34b35')
+  ctx.setLineDash([])
+  for(const i of visible) {
+    ctx.strokeStyle=colors[i]
+    ctx.lineWidth=i===2?1.3:2.7
+    ctx.beginPath()
+    lines[i].forEach((v,t)=>ctx.lineTo(x(t),y(v)))
+    ctx.stroke()
+  }
+  for(const i of [...visible,4]) {
+    const t=alarms[i]
+    if(t<0)continue
+    ctx.fillStyle=colors[i]
+    ctx.beginPath()
+    ctx.arc(x(t),y(lines[Math.min(i,3)][t]),5,0,2*Math.PI)
+    ctx.fill()
+  }
+}
+function update(){
+  const lines=run(options)
+  const metrics=evaluate(lines)
+  const alarms=[metrics[0].time,...metrics.map(m=>m.alarm)]
+  draw(lines,alarms)
+  get('seed').textContent='種子 '+options.seed
+  get('low').setAttribute('aria-pressed',options.low)
+  get('safe').setAttribute('aria-pressed',!options.low)
+  get('metrics').innerHTML=['參考血糖',...methods].map((name,i)=>{
+    if(i===2&&!get('naive').checked)return ''
+    const t=alarms[i]
+    let label = t<0 ? (i===0?'未越線':'未觸發') : '第 '+t+' 分鐘'
+    if(i>0 && t>=0 && !options.low) label+=' · 誤報'
+    return '<div style="--c:'+colors[i]+'"><span>'+name+'</span><b>'+label+'</b></div>'
+  }).join('')
+  for(const key of sliders){
+    get(key).value=options[key]
+    get(key+'Out').textContent=options[key]+(key==='noise'?' mg/dL':' 分鐘')
+  }
+  get('results').innerHTML=batch(options).map((s,i)=>{
+    const values=[methods[i],s.error.toFixed(2)+' mg/dL',s.delays,s.median===null?'—':s.median+' 分',s.early,s.miss,s.falseAlarm+' / 200']
+    return '<tr>'+values.map(v=>'<td>'+v+'</td>').join('')+'</tr>'
+  }).join('')
+}
+get('low').onclick=()=>{options.low=true;update()}
+get('safe').onclick=()=>{options.low=false;update()}
+get('reset').onclick=()=>{
+  options={...defaults}
+  get('naive').checked=false
+  get('group').value='1'
+  update()
+}
+get('group').onchange=()=>{
+  options.start=Number(get('group').value)
+  options.seed=options.start
+  update()
+}
+get('next').onclick=()=>{options.seed=options.start+(options.seed-options.start+1)%200;update()}
+get('naive').onchange=update
+for(const key of sliders)get(key).oninput=()=>{options[key]=Number(get(key).value);update()}
+get('csv').onclick=()=>{
+  const rows=['tau_min,sigma_mg_dl,h_min,seed,scenario,method,reference_cross_min,first_alarm_min,fall_MAE_mg_dl']
+  for(let seed=options.start;seed<options.start+200;seed++){
+    for(const low of [true,false]){
+      evaluate(run({...options,low,seed})).forEach(({time,alarm,error},i)=>{
+        rows.push([options.tau,options.noise,options.gain,seed,low?'low':'near',methods[i],time<0?'':time,alarm<0?'':alarm,low?error:''].join(','))
+      })
+    }
+  }
+  const link=document.createElement('a')
+  link.href=URL.createObjectURL(new Blob(['\uFEFF'+rows.join('\r\n')],{type:'text/csv;charset=utf-8'}))
+  link.download='CGM-'+options.start+'-tau'+options.tau+'-sd'+options.noise+'-h'+options.gain+'.csv'
+  link.click()
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000)
+}
+window.addEventListener('resize',update)
+update()
+</script>
+</html>
